@@ -1,14 +1,15 @@
 {
   "name": "dsh-ai-daily",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Read daily AI briefings inside DeepSeek Harness: browse by date, search, filter unread, and rank stories by your recent work and searches. · 把桌面 AI日报 变成 DSH 里的阅读面板。",
+  "description": "Self-updating daily AI briefing inside DeepSeek Harness: the plugin searches the web every day, builds a dated briefing, and ranks it by the sessions and searches you have been working on. · 每天自动生成 AI 日报，并按照你当前关注的方向排序。",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
     "ai-daily",
     "briefing",
     "news",
+    "digest",
     "reader",
     "日报"
   ],

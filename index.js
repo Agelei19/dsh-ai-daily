@@ -1,25 +1,34 @@
 /**
  * AI 日报 Host half.
  *
- * Reads the HTML reports produced by the user's existing AI日报 pipeline,
- * derives a live focus profile from recent DSH sessions and web searches,
- * and serves both to the Client panel over one Connection RPC channel.
+ * Generates a fresh daily briefing every day by searching the web through the
+ * Host `web` service, ranks the sources against the user's current focus
+ * (derived from recent DSH sessions and web searches), caches the briefing on
+ * disk, and serves everything to the Client panel over one Connection RPC
+ * channel. No external folder and no manual import is involved.
  */
-import { readdir, readFile } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CHANNEL = '/ai-daily'
-const FALLBACK_SOURCE = join(homedir(), 'Desktop', 'AI日报')
-const REPORT_CACHE_MS = 5_000
-const ACTIVITY_CACHE_MS = 30_000
+const STATE_VERSION = 1
 const DAY = 86_400_000
+const HOUR = 3_600_000
 const WORK_WINDOW_DAYS = 14
 const MAX_SESSIONS = 24
 const MAX_CHUNKS = 240
 const MAX_SEARCHES = 24
+const MAX_REPORTS = 30
+const DEFAULT_MAX_ITEMS = 24
+const DEFAULT_REFRESH_HOURS = 6
+const MAX_QUERIES = 6
+const SEARCH_TIMEOUT_MS = 20_000
+const GENERATION_TIMEOUT_MS = 45_000
+const TICK_MS = 30 * 60_000
+const ACTIVITY_CACHE_MS = 30_000
 
 /** Shared response headers: these endpoints are user data, never cacheable or sniffable. */
 const HEADERS_JSON = Object.freeze({
@@ -33,12 +42,15 @@ const HEADERS_TEXT = Object.freeze({
   'x-content-type-options': 'nosniff',
 })
 
-/** The eight standing interests from 关注画像.md, used as the scoring lexicon. */
+/** The eight standing interests used as the scoring lexicon and the search seeds. */
 const THEMES = [
   {
     id: 'agents',
     label: '多智能体 / 协作',
     en: 'Multi-agent systems',
+    query: 'AI 智能体 多智能体 协作 编排',
+    type: '行业',
+    group: '二、编程与技术',
     terms: [
       '多智能体', '智能体', 'multi-agent', 'multi agent', 'agent team', 'agent teams',
       '协作', '编排', 'orchestration', 'subagent', '子智能体', 'crew', 'autogen',
@@ -49,6 +61,9 @@ const THEMES = [
     id: 'platform',
     label: 'Agent 平台与工具链',
     en: 'Agent platforms & toolchains',
+    query: 'AI Agent 平台 MCP 工具链 工作流',
+    type: '行业',
+    group: '二、编程与技术',
     terms: [
       'mcp', 'skills', 'skill', 'hooks', '工具调用', 'tool use', 'tool calling',
       'agent platform', 'agent 平台', '智能体平台', '工作流', 'workflow', 'claude code',
@@ -60,6 +75,9 @@ const THEMES = [
     id: 'evolution',
     label: '自我进化 / 长期记忆',
     en: 'Self-evolution & memory',
+    query: 'AI Agent 长期记忆 自我进化 continual learning',
+    type: '风向',
+    group: '二、编程与技术',
     terms: [
       '自我进化', 'self-improve', 'self improvement', '自进化', '长期记忆', 'memory',
       '记忆', '学习', '强化学习', 'rl', 'reflection', '反思', '经验', 'skill 自动',
@@ -70,6 +88,9 @@ const THEMES = [
     id: 'document',
     label: '文档智能 / 内容制作',
     en: 'Document agents & content',
+    query: 'AI 文档 智能体 知识库 RAG',
+    type: '风向',
+    group: '二、编程与技术',
     terms: [
       '文档', 'document', 'ppt', '幻灯片', 'word', 'excel', '表格', 'pdf', 'office',
       '写作', '内容制作', '文章', '报告', '排版', 'knowledge base', '知识库',
@@ -80,6 +101,9 @@ const THEMES = [
     id: 'model',
     label: '模型 / 成本 / 推理',
     en: 'Models, cost & inference',
+    query: '大模型 发布 开源 推理 成本',
+    type: '重点',
+    group: '一、重点新闻',
     terms: [
       '模型', 'model', '推理', 'inference', '训练', 'training', '成本', 'cost',
       '价格', 'token', '算力', 'gpu', '昇腾', 'nvidia', '英伟达', '量化',
@@ -91,6 +115,9 @@ const THEMES = [
     id: 'landing',
     label: 'AI 落地 / FDE',
     en: 'AI adoption & FDE',
+    query: 'AI 企业 落地 部署 案例',
+    type: '落地',
+    group: '三、落地与案例',
     terms: [
       '落地', 'fde', 'forward deployed', '企业', '行业', '客户', '交付', '部署',
       '咨询', '解决方案', 'solution', 'roi', '降本', '提效', '数智化', '数字化',
@@ -101,6 +128,9 @@ const THEMES = [
     id: 'cases',
     label: '案例 / 表达 / 产品',
     en: 'Cases, products & storytelling',
+    query: 'AI 产品 发布 案例',
+    type: '行业',
+    group: '三、落地与案例',
     terms: [
       '案例', 'case study', '产品', 'product', '发布', 'launch', '体验', '交互',
       'ui', 'ux', '设计', 'design', '增长', '商业化', '创业', 'startup',
@@ -111,6 +141,9 @@ const THEMES = [
     id: 'embodied',
     label: '具身智能 / 机器人',
     en: 'Embodied AI & robotics',
+    query: '具身智能 机器人 人形 量产',
+    type: '具身',
+    group: '四、具身智能',
     terms: [
       '具身', 'embodied', '机器人', 'robot', 'robotics', '人形', 'humanoid',
       '机械臂', '灵巧手', '关节', '伺服', '减速器', '传感器', '端侧', 'edge',
@@ -119,6 +152,28 @@ const THEMES = [
   },
 ]
 
+const GROUP_ORDER = ['一、重点新闻', '二、编程与技术', '三、落地与案例', '四、具身智能']
+
+/** Generic searches that keep the briefing useful before any session signal exists. */
+const BASE_QUERIES = ['AI 大模型 最新进展', '人工智能 行业 动态']
+
+/** The one-line action the reader gets next to the lead, per leading theme. */
+const ACTION_TIPS = {
+  agents: { zh: '挑一个重复流程，交给多智能体跑一轮，记录谁在哪个环节省了时间。', en: 'Pick one repetitive flow, run it through a small agent team, and note where time was saved.' },
+  platform: { zh: '把今天看到的一个工具接进现有工作流，哪怕只替换一个步骤。', en: 'Plug one tool from today into an existing workflow, even if it only replaces one step.' },
+  evolution: { zh: '把一次成功的长任务复盘成可复用的 skill 或提示，观察下次的成本变化。', en: 'Turn one successful long task into a reusable skill or prompt, then watch the cost next time.' },
+  document: { zh: '用文档 agent 产出一份真实材料，检查排版、引用和事实是否站得住。', en: 'Produce one real document with an agent and check formatting, citations and facts.' },
+  model: { zh: '给当前任务换一个模型或推理档位，记录质量和成本的差别。', en: 'Swap the model or reasoning level on one task and record the quality and cost difference.' },
+  landing: { zh: '找一个同行案例，写下它在你的场景里能落地的那一步和前置条件。', en: 'Pick one peer case and write the single step you could adopt, plus its prerequisites.' },
+  cases: { zh: '拆一个今天的产品或案例，写出它解决的具体问题和取舍。', en: 'Take apart one product or case today: the problem it solves and what it trades away.' },
+  embodied: { zh: '关注一条量产或供应链信号，判断它对成本和交付节奏的影响。', en: 'Track one mass-production or supply-chain signal and judge its effect on cost and delivery.' },
+}
+const DEFAULT_ACTION = {
+  zh: '挑一条今天最相关的进展，用十分钟验证它能解决你手上的哪个问题。',
+  en: 'Pick the most relevant update today and spend ten minutes checking which of your problems it solves.',
+}
+
+/** Default interests, used as a prior before the session signal arrives. */
 const DEFAULT_PROFILE = [
   { label: '具身机器人与制造', detail: '真机、量产、供应链和端侧部署', themeId: 'embodied' },
   { label: '供应链运营', detail: 'AI 在供应链与运营中的实际落地', themeId: 'landing' },
@@ -127,62 +182,37 @@ const DEFAULT_PROFILE = [
   { label: 'AI 文档与内容制作', detail: '文档 agent、PPT 与内容生产', themeId: 'document' },
 ]
 
-let reportCache = { key: '', at: 0, reports: [], live: false }
 let activityCache = { at: 0, value: null }
-let profileCache = { key: '', at: 0, value: null }
+let stateCache = { at: 0, value: null }
+let generating = null
 
-/** Required Host services. `sessionQuery` is optional because it is feature-gated. */
+/** Required Host services. `sessionQuery` and `web` are optional because they are feature-gated. */
 export const inject = ['connection', 'webServer']
 
 /**
- * Register the AI日报 data channel.
+ * Register the AI日报 data channel and the daily refresh timer.
  * @param ctx - Host Cordis context.
- * @param config - bundle config, primarily `sourceDir`.
+ * @param config - bundle config: `refreshHours`, `maxItems`, `queries`.
  */
 export function apply(ctx, config) {
-  const handler = async (endpoint, payload, signal) => {
+  const handler = async (endpoint, payload) => {
     try {
+      const settings = readSettings(config)
       if (endpoint === 'bootstrap') {
-        const sourceDir = resolveSourceDir(config)
-        const loaded = await loadReports(sourceDir, Boolean(payload?.force))
-        const profile = await loadProfile(sourceDir)
-        const activity = await loadActivity(ctx, Boolean(payload?.force))
-        const focus = scoreSignals(profile, activity, payload?.focus, loaded.reports)
-        const active = pickActive(loaded.reports, payload?.date)
-        return ok({
-          reports: loaded.reports.map(reportMeta),
-          active,
-          profile,
-          focus,
-          source: {
-            dir: sourceDir,
-            live: loaded.live,
-            reportCount: loaded.reports.length,
-          },
-          generatedAt: new Date().toISOString(),
-        })
+        return ok(await bootstrap(ctx, settings, payload))
       }
-
       if (endpoint === 'report') {
-        const sourceDir = resolveSourceDir(config)
-        const loaded = await loadReports(sourceDir, Boolean(payload?.force))
-        const active = pickActive(loaded.reports, payload?.date)
-        if (!active) return fail('not_found', '还没有可用的日报')
-        return ok({ active, source: { dir: sourceDir, live: loaded.live } })
+        return ok(await readReport(ctx, settings, payload))
       }
-
+      if (endpoint === 'refresh') {
+        return ok(await bootstrap(ctx, settings, { ...payload, force: true }))
+      }
       if (endpoint === 'signals') {
-        const sourceDir = resolveSourceDir(config)
-        const loaded = await loadReports(sourceDir, Boolean(payload?.force))
-        const profile = await loadProfile(sourceDir)
         const activity = await loadActivity(ctx, Boolean(payload?.force))
-        return ok({
-          profile,
-          focus: scoreSignals(profile, activity, payload?.focus, loaded.reports),
-          generatedAt: new Date().toISOString(),
-        })
+        const state = await loadState(ctx)
+        const focus = scoreSignals(activity, payload?.focus, state.reports)
+        return ok({ focus, generatedAt: new Date().toISOString() })
       }
-
       return fail('not_found', `未知操作: ${endpoint}`)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -196,6 +226,14 @@ export function apply(ctx, config) {
     handler: (req, res) => serveHttp(ctx, handler, req, res),
   })
   ctx.effect(() => () => { void dispose() }, 'ai-daily: HTTP channel')
+
+  const tick = () => {
+    void ensureTodayReport(ctx, readSettings(config), false).catch(() => {})
+  }
+  ctx.effect(() => {
+    const timer = setInterval(tick, TICK_MS)
+    return () => clearInterval(timer)
+  }, 'ai-daily: daily refresh timer')
 }
 
 /**
@@ -251,7 +289,7 @@ async function serveHttp(ctx, handler, req, res) {
     return
   }
 
-  const result = await handler(endpoint, payload, undefined, admission.peer)
+  const result = await handler(endpoint, payload)
   res.writeHead(200, HEADERS_JSON)
   res.end(JSON.stringify(result))
 }
@@ -264,71 +302,92 @@ function fail(code, message, details) {
   return { ok: false, error: { code, message, details } }
 }
 
-function resolveSourceDir(config) {
-  const configured = typeof config?.sourceDir === 'string' ? config.sourceDir.trim() : ''
-  if (!configured) return FALLBACK_SOURCE
-  if (configured.startsWith('~/')) return join(homedir(), configured.slice(2))
-  return resolve(configured)
+function readSettings(config) {
+  const refreshHours = Number(config?.refreshHours)
+  const maxItems = Number(config?.maxItems)
+  return {
+    refreshHours: Number.isFinite(refreshHours) && refreshHours >= 1 ? Math.min(48, refreshHours) : DEFAULT_REFRESH_HOURS,
+    maxItems: Number.isFinite(maxItems) && maxItems >= 4 ? Math.min(40, Math.round(maxItems)) : DEFAULT_MAX_ITEMS,
+    queries: Array.isArray(config?.queries)
+      ? config.queries.filter(query => typeof query === 'string' && query.trim()).map(query => query.trim().slice(0, 120)).slice(0, 4)
+      : [],
+  }
 }
 
-async function loadReports(sourceDir, force) {
+function todayKey(now = new Date()) {
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
+const WEEKDAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+function weekdayLabel(dateKey, zh = true) {
+  const parts = String(dateKey).split('-').map(Number)
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return ''
+  const date = new Date(parts[0], parts[1] - 1, parts[2])
+  return (zh ? WEEKDAYS : WEEKDAYS_EN)[date.getDay()] ?? ''
+}
+
+function isFresh(report, refreshHours) {
+  if (!report?.updatedAt) return false
+  const stamp = Date.parse(report.updatedAt)
+  if (!Number.isFinite(stamp)) return false
+  return Date.now() - stamp < refreshHours * HOUR
+}
+
+function pluginDataDir() {
+  const base = typeof process.env.DSH_PROFILE_DIR === 'string' && process.env.DSH_PROFILE_DIR.trim()
+    ? process.env.DSH_PROFILE_DIR.trim()
+    : join(homedir(), '.dsh')
+  return join(base, 'ai-daily')
+}
+
+function statePath() {
+  return join(pluginDataDir(), 'state.json')
+}
+
+async function loadState(ctx) {
   const now = Date.now()
-  if (!force && reportCache.key === sourceDir && now - reportCache.at < REPORT_CACHE_MS) {
-    return reportCache
+  if (stateCache.value && now - stateCache.at < 2_000) return stateCache.value
+  let raw = ''
+  try {
+    raw = await readFile(statePath(), 'utf8')
+  } catch {
+    // First run: an empty cache is a valid starting point.
   }
-
-  const reports = []
-  const files = []
-  for (const [dir, priority] of [[sourceDir, 0], [join(sourceDir, '历史日报'), 1]]) {
-    let names
-    try {
-      names = await readdir(dir)
-    } catch {
-      continue
+  let value = { version: STATE_VERSION, reports: [] }
+  try {
+    const parsed = raw ? JSON.parse(raw) : null
+    if (parsed && Array.isArray(parsed.reports)) {
+      value = {
+        version: parsed.version ?? STATE_VERSION,
+        reports: parsed.reports
+          .filter(report => report && typeof report.date === 'string' && Array.isArray(report.items))
+          .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+          .slice(0, MAX_REPORTS),
+      }
     }
-    for (const name of names) {
-      if (!/\.html?$/i.test(name)) continue
-      files.push({ path: join(dir, name), name, priority })
-    }
+  } catch {
+    // A corrupt cache is dropped rather than surfaced: the next run regenerates it.
   }
-
-  for (const file of files) {
-    try {
-      const html = await readFile(file.path, 'utf8')
-      const data = parseReportHtml(html)
-      if (!data) continue
-      data.date = typeof data.date === 'string' && data.date ? data.date : file.name.replace(/\.html?$/i, '')
-      data.items = Array.isArray(data.items) ? data.items : []
-      reports.push(data)
-    } catch {
-      // A malformed report should not hide the rest of the archive.
-    }
-  }
-
-  let live = reports.length > 0
-  let result = reports
-  if (!live) {
-    result = await loadSeed()
-    live = false
-  }
-
-  // Today's file in the root wins over a same-date archived copy.
-  const byDate = new Map()
-  for (const report of result) {
-    if (!report.date) continue
-    const existing = byDate.get(report.date)
-    if (!existing || (report.items?.length ?? 0) > (existing.items?.length ?? 0)) byDate.set(report.date, report)
-  }
-
-  const normalized = [...byDate.values()]
-    .map(withMeta)
-    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
-
-  reportCache = { key: sourceDir, at: now, reports: normalized, live }
-  return reportCache
+  stateCache = { at: now, value }
+  return value
 }
 
-async function loadSeed() {
+async function saveState(state) {
+  const dir = pluginDataDir()
+  await mkdir(dir, { recursive: true })
+  const path = statePath()
+  const temp = `${path}.${process.pid}.tmp`
+  await writeFile(temp, JSON.stringify(state), 'utf8')
+  await rename(temp, path)
+  stateCache = { at: Date.now(), value: state }
+}
+
+async function loadDemoReports() {
   try {
     const raw = await readFile(join(HERE, 'seed.json'), 'utf8')
     const parsed = JSON.parse(raw)
@@ -338,31 +397,138 @@ async function loadSeed() {
   }
 }
 
-function parseReportHtml(html) {
-  const match = /<script[^>]*id=["']brief-data["'][^>]*>([\s\S]*?)<\/script>/i.exec(html)
-  if (!match) return null
-  const text = match[1].trim().replace(/<\\\//g, '</')
-  return JSON.parse(text)
+async function bootstrap(ctx, settings, payload) {
+  const force = Boolean(payload?.force)
+  const state = await loadState(ctx)
+  const activity = await loadActivity(ctx, force)
+
+  // Regenerate before answering on an explicit refresh, otherwise warm the
+  // cache in the background so the panel paints instantly.
+  let pending = false
+  if (force) {
+    await ensureTodayReport(ctx, settings, true, activity).catch(() => {})
+  } else if (needsRefresh(state, settings)) {
+    pending = true
+    void ensureTodayReport(ctx, settings, false, activity).catch(() => {})
+  }
+
+  const fresh = await loadState(ctx)
+  const reports = fresh.reports
+  const demo = reports.length ? [] : await loadDemoReports()
+  const merged = mergeReports(reports, demo)
+  const active = pickActive(merged, payload?.date)
+  const focus = scoreSignals(activity, payload?.focus, merged)
+  const live = merged.length > 0 && merged[0]?.source === 'auto'
+
+  return {
+    reports: merged.map(reportMeta),
+    active,
+    focus,
+    demo: demo.length > 0,
+    source: {
+      mode: live ? 'auto' : 'demo',
+      live,
+      generating: Boolean(generating) || pending,
+      engine: 'web',
+      refreshHours: settings.refreshHours,
+      updatedAt: fresh.reports[0]?.updatedAt ?? '',
+      nextRefreshAt: nextRefreshAt(fresh.reports[0], settings),
+      queryCount: state.reports[0]?.meta?.queries ?? 0,
+    },
+    generatedAt: new Date().toISOString(),
+  }
 }
 
-function withMeta(report) {
-  const items = report.items ?? []
-  const groups = []
-  const seen = new Set()
-  for (const item of items) {
-    const name = item.group || '未分组'
-    if (seen.has(name)) continue
-    seen.add(name)
-    groups.push(name)
+async function readReport(ctx, settings, payload) {
+  const state = await loadState(ctx)
+  const demo = state.reports.length ? [] : await loadDemoReports()
+  const merged = mergeReports(state.reports, demo)
+  const active = pickActive(merged, payload?.date)
+  if (!active) return fail('not_found', '还没有可用的日报')
+  return {
+    active,
+    generating: Boolean(generating),
+    source: {
+      mode: active.source === 'auto' ? 'auto' : 'demo',
+      live: active.source === 'auto',
+      generating: Boolean(generating),
+      refreshHours: settings.refreshHours,
+      updatedAt: state.reports[0]?.updatedAt ?? '',
+    },
   }
+}
+
+function nextRefreshAt(report, settings) {
+  if (!report?.updatedAt) return ''
+  const stamp = Date.parse(report.updatedAt)
+  if (!Number.isFinite(stamp)) return ''
+  return new Date(stamp + settings.refreshHours * HOUR).toISOString()
+}
+
+function needsRefresh(state, settings) {
+  const today = todayKey()
+  const report = state.reports.find(entry => entry.date === today)
+  if (!report) return true
+  return !isFresh(report, settings.refreshHours)
+}
+
+/** Generate today's report once; concurrent callers share the same promise. */
+async function ensureTodayReport(ctx, settings, force, activityHint) {
+  if (generating) return generating
+  const date = todayKey()
+  const state = await loadState(ctx)
+  const existing = state.reports.find(report => report.date === date)
+  if (!force && existing && isFresh(existing, settings.refreshHours)) return existing
+
+  generating = (async () => {
+    const activity = activityHint ?? await loadActivity(ctx, true)
+    const focus = scoreSignals(activity, undefined, state.reports)
+    try {
+      const report = await generateReport(ctx, settings, focus, date)
+      if (!report) return existing ?? null
+      const next = {
+        version: STATE_VERSION,
+        reports: [report, ...state.reports.filter(entry => entry.date !== date)]
+          .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+          .slice(0, MAX_REPORTS),
+      }
+      await saveState(next)
+      return report
+    } finally {
+      generating = null
+    }
+  })()
+
+  return generating
+}
+
+function mergeReports(live, demo) {
+  // Real generated briefings always win: the bundled sample is only there to
+  // give the panel something to read before the first generation lands.
+  if (live.length) return live
+  return demo.map(report => normalizeReport({ ...report, source: 'demo' }))
+}
+
+function normalizeReport(report) {
+  const items = (report.items ?? []).map((item, index) => ({
+    ...item,
+    n: Number.isFinite(item.n) ? item.n : index + 1,
+    id: item.id || `${report.date}:${item.n ?? index + 1}`,
+  }))
   return {
     date: report.date,
-    weekday: report.weekday || '',
+    weekday: report.weekday || weekdayLabel(report.date, true),
     generated: report.generated || '',
+    generatedAt: report.generatedAt || report.updatedAt || '',
+    updatedAt: report.updatedAt || '',
+    source: report.source === 'auto' ? 'auto' : 'demo',
     lead: report.lead || '',
+    leadEn: report.leadEn || '',
     action: report.action || '',
+    actionEn: report.actionEn || '',
     items,
-    groups,
+    groups: collectGroups(items),
+    meta: report.meta ?? null,
   }
 }
 
@@ -371,11 +537,13 @@ function reportMeta(report) {
     date: report.date,
     weekday: report.weekday,
     generated: report.generated,
+    updatedAt: report.updatedAt,
     lead: report.lead,
     action: report.action,
     groups: report.groups,
     count: report.items.length,
     types: countTypes(report.items),
+    source: report.source,
   }
 }
 
@@ -388,6 +556,22 @@ function pickActive(reports, date) {
   return reports[0]
 }
 
+function collectGroups(items) {
+  const groups = []
+  const seen = new Set()
+  for (const item of items) {
+    const name = item.group || '未分组'
+    if (seen.has(name)) continue
+    seen.add(name)
+    groups.push(name)
+  }
+  return groups.sort((a, b) => {
+    const left = GROUP_ORDER.indexOf(a)
+    const right = GROUP_ORDER.indexOf(b)
+    return (left < 0 ? 99 : left) - (right < 0 ? 99 : right)
+  })
+}
+
 function countTypes(items) {
   const counts = {}
   for (const item of items) {
@@ -397,55 +581,200 @@ function countTypes(items) {
   return counts
 }
 
-async function loadProfile(sourceDir) {
-  const key = join(sourceDir, '工具', '关注画像.md')
-  const now = Date.now()
-  if (profileCache.key === key && now - profileCache.at < 60_000) return profileCache.value
-
-  let markdown = ''
+/**
+ * Run the web searches and turn their sources into one briefing.
+ * @returns a report, or null when the web service returns nothing usable.
+ */
+async function generateReport(ctx, settings, focus, date) {
+  const queries = buildQueries(focus, settings)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), GENERATION_TIMEOUT_MS)
+  let sources = []
+  let failed = 0
   try {
-    markdown = await readFile(key, 'utf8')
-  } catch {
-    // The archive can exist without the profile tooling; the default profile still works.
+    const web = (typeof ctx.get === 'function' ? ctx.get('web') : undefined) ?? ctx.web
+    if (!web || typeof web.search !== 'function') {
+      throw new Error('Host 的 web 搜索服务不可用，无法自动生成日报。')
+    }
+    const results = await Promise.all(queries.map(async (entry) => {
+      try {
+        const result = await web.search({ query: entry.query, maxResults: 8 }, controller.signal)
+        return { entry, result }
+      } catch {
+        failed += 1
+        return { entry, result: null }
+      }
+    }))
+    for (const { entry, result } of results) {
+      for (const source of result?.sources ?? []) {
+        if (!source || typeof source.url !== 'string' || !source.url) continue
+        sources.push({ ...source, themeId: entry.themeId, rank: entry.rank })
+      }
+    }
+  } finally {
+    clearTimeout(timer)
   }
 
-  const updatedAt = /自动更新[，,]\s*(\d{4}-\d{2}-\d{2})/.exec(markdown)?.[1] ?? ''
-  const block = /\*\*近期关注[^\n]*\*\*\s*\n([\s\S]*?)(?=\n##\s|\n#\s|$)/.exec(markdown)?.[1] ?? ''
-  const bullets = block
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => /^[-*]\s+/.test(line))
-    .map(line => line.replace(/^[-*]\s+/, '').trim())
-    .filter(Boolean)
+  const items = rankItems(sources, focus, date, settings.maxItems)
+  if (!items.length) return null
 
-  const focus = bullets.map((line) => {
-    const cut = line.search(/[：:]/)
-    const label = (cut >= 0 ? line.slice(0, cut) : line).trim()
-    const detail = cut >= 0 ? line.slice(cut + 1).trim() : ''
-    return { label, detail, themeId: bestThemeFor(`${label} ${detail}`)?.id ?? null }
+  const topThemes = topThemeIds(focus, 3)
+  const domains = new Set(items.map(item => item.source).filter(Boolean))
+  const themeLabels = topThemes.map(id => THEMES.find(theme => theme.id === id)?.label).filter(Boolean)
+  const themeLabelsEn = topThemes.map(id => THEMES.find(theme => theme.id === id)?.en).filter(Boolean)
+  const leading = topThemes[0] ?? 'model'
+  const tip = ACTION_TIPS[leading] ?? DEFAULT_ACTION
+
+  const stamp = new Date()
+  return normalizeReport({
+    date,
+    weekday: weekdayLabel(date, true),
+    generated: `${date} ${String(stamp.getHours()).padStart(2, '0')}:${String(stamp.getMinutes()).padStart(2, '0')}`,
+    generatedAt: stamp.toISOString(),
+    updatedAt: stamp.toISOString(),
+    source: 'auto',
+    lead: themeLabels.length
+      ? `今天自动聚合了 ${items.length} 条进展，来自 ${domains.size} 个来源，重点在${themeLabels.join('、')}方向上。`
+      : `今天自动聚合了 ${items.length} 条进展，来自 ${domains.size} 个来源，覆盖 AI 前沿的多个方向。`,
+    leadEn: themeLabelsEn.length
+      ? `${items.length} updates from ${domains.size} sources today, led by ${themeLabelsEn.join(', ')}.`
+      : `${items.length} updates from ${domains.size} sources today across the AI frontier.`,
+    action: tip.zh,
+    actionEn: tip.en,
+    items,
+    meta: {
+      queries: queries.length,
+      succeeded: queries.length - failed,
+      failed,
+      engine: 'web',
+    },
   })
-
-  const value = {
-    focus: focus.length ? focus : DEFAULT_PROFILE,
-    updatedAt,
-    path: key,
-    available: focus.length > 0,
-  }
-  profileCache = { key, at: now, value }
-  return value
 }
 
-function bestThemeFor(text) {
-  let best = null
-  let bestHits = 0
-  for (const theme of THEMES) {
-    const hits = themeHits(text, theme)
-    if (hits > bestHits) {
-      best = theme
-      bestHits = hits
-    }
+function buildQueries(focus, settings) {
+  const ranked = topThemeIds(focus, 4).map(id => THEMES.find(theme => theme.id === id)).filter(Boolean)
+  const entries = []
+  const seen = new Set()
+  const push = (query, themeId, rank) => {
+    const key = query.toLowerCase()
+    if (seen.has(key) || entries.length >= MAX_QUERIES) return
+    seen.add(key)
+    entries.push({ query, themeId, rank })
   }
-  return best
+  for (const theme of ranked) push(theme.query, theme.id, 0)
+  for (const query of settings.queries) push(query, null, 1)
+  for (const query of BASE_QUERIES) push(query, null, 2)
+  for (const theme of THEMES) push(theme.query, theme.id, 3)
+  return entries.slice(0, MAX_QUERIES)
+}
+
+function topThemeIds(focus, limit) {
+  const themes = focus?.themes ?? []
+  const active = themes.filter(theme => !theme.muted && theme.score > 0)
+  const chosen = (active.length ? active : themes.filter(theme => !theme.muted)).slice(0, limit)
+  return chosen.map(theme => theme.id)
+}
+
+function rankItems(sources, focus, date, maxItems) {
+  const themeScore = new Map()
+  for (const theme of focus?.themes ?? []) themeScore.set(theme.id, theme.score)
+  const searchTerms = (focus?.searches ?? []).map(entry => String(entry.query ?? '').toLowerCase()).filter(Boolean)
+
+  const scored = []
+  const seen = new Set()
+  for (const source of sources) {
+    const url = typeof source.url === 'string' ? source.url.trim() : ''
+    if (!/^https?:\/\//i.test(url)) continue
+    const key = normalizeUrl(url)
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    const title = cleanText(source.title || source.snippet || url)
+    if (!title) continue
+    const summary = cleanText(source.snippet || source.summary || '')
+    const theme = THEMES.find(candidate => candidate.id === source.themeId) ?? null
+    const base = theme ? (themeScore.get(theme.id) ?? 0) / 100 : 0.2
+    const text = `${title} ${summary}`.toLowerCase()
+    const termHits = searchTerms.filter(term => term.length >= 2 && text.includes(term)).length
+    const recency = recencyBonus(source.publishedAt)
+    const score = (base * 55) + Math.min(20, termHits * 8) + Math.min(15, rankBonus(source.rank)) + recency
+    scored.push({ source, title, summary, theme, score })
+  }
+
+  scored.sort((left, right) => right.score - left.score)
+  const kept = scored.slice(0, Math.max(1, maxItems))
+  kept.sort((left, right) => {
+    const leftGroup = GROUP_ORDER.indexOf(left.theme?.group ?? '')
+    const rightGroup = GROUP_ORDER.indexOf(right.theme?.group ?? '')
+    const byGroup = (leftGroup < 0 ? 99 : leftGroup) - (rightGroup < 0 ? 99 : rightGroup)
+    return byGroup || right.score - left.score
+  })
+
+  return kept.map((entry, index) => {
+    const theme = entry.theme
+    return {
+      n: index + 1,
+      id: `${date}:${index + 1}`,
+      type: theme?.type ?? '行业',
+      topic: theme?.label ?? '综合',
+      title: entry.title,
+      summary: entry.summary.slice(0, 320),
+      why: '',
+      source: domainOf(entry.source.url),
+      time: formatPublished(entry.source.publishedAt),
+      url: entry.source.url,
+      group: theme?.group ?? '一、重点新闻',
+      score: Math.max(1, Math.min(100, Math.round(entry.score))),
+    }
+  })
+}
+
+function rankBonus(rank) {
+  if (rank === 0) return 15
+  if (rank === 1) return 8
+  if (rank === 2) return 4
+  return 0
+}
+
+function recencyBonus(publishedAt) {
+  const stamp = Date.parse(String(publishedAt ?? ''))
+  if (!Number.isFinite(stamp)) return 0
+  const age = Date.now() - stamp
+  if (age < 0) return 10
+  if (age < DAY) return 10
+  if (age < 3 * DAY) return 6
+  if (age < 7 * DAY) return 3
+  return 0
+}
+
+function formatPublished(publishedAt) {
+  const stamp = Date.parse(String(publishedAt ?? ''))
+  const date = new Date(Number.isFinite(stamp) ? stamp : Date.now())
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function normalizeUrl(url) {
+  try {
+    const parsed = new URL(url)
+    return `${parsed.hostname.replace(/^www\./, '')}${parsed.pathname.replace(/\/$/, '')}`.toLowerCase()
+  } catch {
+    return url.toLowerCase()
+  }
+}
+
+function domainOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return 'web'
+  }
+}
+
+function cleanText(value) {
+  return String(value ?? '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 async function loadActivity(ctx, force) {
@@ -460,7 +789,7 @@ async function loadActivity(ctx, force) {
     works: [],
     searches: [],
     chunks: [],
-    message: 'sessionQuery 未启用，暂时只能按关注画像排序。',
+    message: 'sessionQuery 未启用，暂时按默认关注主题排序。',
   }
 
   const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined
@@ -473,7 +802,7 @@ async function loadActivity(ctx, force) {
   try {
     records = await query.listSessions()
   } catch {
-    activityCache = { at: now, value: { ...empty, message: '读取最近会话失败，暂时按关注画像排序。' } }
+    activityCache = { at: now, value: { ...empty, message: '读取最近会话失败，暂时按默认关注主题排序。' } }
     return activityCache.value
   }
 
@@ -634,10 +963,11 @@ function themeHits(text, theme) {
   return hits
 }
 
-function scoreSignals(profile, activity, preferences, reports = reportCache.reports ?? []) {
+function scoreSignals(activity, preferences, reports = []) {
   const mute = new Set(Array.isArray(preferences?.mute) ? preferences.mute : [])
   const boost = new Set(Array.isArray(preferences?.boost) ? preferences.boost : [])
   const chunks = activity?.chunks ?? []
+  const profile = { focus: DEFAULT_PROFILE }
 
   const rawThemes = THEMES.map((theme) => {
     let raw = 0
@@ -674,7 +1004,6 @@ function scoreSignals(profile, activity, preferences, reports = reportCache.repo
 
   // Item scoring uses the same lexicon, weighted by how much each theme
   // currently matters, plus direct overlap with recent search strings.
-  const pending = []
   for (const report of reports ?? []) {
     for (const item of report.items ?? []) {
       const text = [item.title, item.summary, item.why, item.topic, item.group, item.source].join(' ')
@@ -686,29 +1015,28 @@ function scoreSignals(profile, activity, preferences, reports = reportCache.repo
         const hits = themeHits(text, definition)
         if (!hits) continue
         raw += Math.min(3, hits) * (0.5 + theme.score / 100)
-        matched.push(theme.label)
+        matched.push(zhLabel(theme.id))
       }
       for (const search of (activity?.searches ?? []).slice(0, 12)) {
         const needle = search.query.toLowerCase()
         if (needle.length >= 2 && String(text).toLowerCase().includes(needle)) raw += 2.5
       }
       const id = `${report.date}:${item.n}`
-      pending.push({ id, raw, matched })
+      itemRaws.push({ id, raw, matched })
       maxItemRaw = Math.max(maxItemRaw, raw)
     }
   }
 
-  for (const entry of pending) {
+  for (const entry of itemRaws) {
     scores[entry.id] = maxItemRaw > 0 ? Math.round((entry.raw / maxItemRaw) * 100) : 0
     matches[entry.id] = entry.matched
-    itemRaws.push(entry)
   }
 
   const latest = reports?.[0]
   const priority = latest
     ? [...latest.items]
       .map(item => ({ n: item.n, score: scores[`${latest.date}:${item.n}`] ?? 0 }))
-      .filter(item => item.score >= 40)
+      .filter(item => item.score >= 30)
       .sort((a, b) => b.score - a.score)
       .slice(0, 4)
       .map(item => item.n)
@@ -753,12 +1081,21 @@ function scoreSignals(profile, activity, preferences, reports = reportCache.repo
   }
 }
 
+function zhLabel(themeId) {
+  return THEMES.find(theme => theme.id === themeId)?.label ?? ''
+}
+
 export const __test = {
-  parseReportHtml,
-  withMeta,
-  themeHits,
-  scoreSignals,
-  loadProfile,
-  loadReports,
   THEMES,
+  todayKey,
+  weekdayLabel,
+  buildQueries,
+  generateReport,
+  rankItems,
+  scoreSignals,
+  themeHits,
+  mergeReports,
+  normalizeReport,
+  statePath,
+  pluginDataDir,
 }

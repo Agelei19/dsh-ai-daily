@@ -86,9 +86,11 @@ window.__ModuleLoader__.load({
         keyboard: 'j / k 移动 · Enter 打开 · m 标为已读 · / 搜索',
         noReport: '这个日期还没有日报',
         noReportHint: '选择左侧其他日期继续浏览。',
-        sourceLive: '实时读取',
-        sourceSeed: '内置存档',
-        sourceNote: '来自 AI日报 文件夹',
+        sourceLive: '自动生成',
+        sourceSeed: '示例数据',
+        sourceNote: '每天自动生成并更新',
+        updating: '生成中',
+        updated: '已更新今日日报',
         openSheet: '调整关注',
         readCount: '已读',
         allRead: '今天的日报读完了',
@@ -99,8 +101,8 @@ window.__ModuleLoader__.load({
         scanHint: '只读取最近 14 天的会话标题、你的提问和网页搜索词；不上传任何内容。',
         scanHeadline: '已结合近 {days} 天的 {sessions} 个工作会话和 {searches} 次搜索，为你调整今日排序。',
         scanNarrative: '今天的注意力集中在 {themes} 等方向。',
-        seedHint: '内置示例数据（演示条目），接入自己的日报文件夹后显示真实日报。',
-        sampleNotice: '未找到日报文件夹，当前显示内置示例数据；在插件配置里填写日报文件夹路径即可换成你自己的日报。',
+        seedHint: '当前显示内置示例数据，自动生成完成后会换成今天的真实日报。',
+        sampleNotice: '还没有生成今天的日报，先显示内置示例数据；插件每天会自动生成，点右上角刷新可立即生成。',
         timeout: '请求超时，请稍后再试。',
         typeAll: '全部类型',
         filterType: '类型',
@@ -178,9 +180,11 @@ window.__ModuleLoader__.load({
         keyboard: 'j / k move · Enter open · m mark read · / search',
         noReport: 'No briefing for this date yet',
         noReportHint: 'Pick another date on the left.',
-        sourceLive: 'Live folder',
-        sourceSeed: 'Bundled archive',
-        sourceNote: 'From the AI日报 folder',
+        sourceLive: 'Auto-generated',
+        sourceSeed: 'Sample data',
+        sourceNote: 'Generated fresh every day and refreshed during the day',
+        updating: 'Generating',
+        updated: 'Today’s briefing is updated',
         openSheet: 'Tune focus',
         readCount: 'read',
         allRead: 'You are through today’s briefing',
@@ -191,8 +195,8 @@ window.__ModuleLoader__.load({
         scanHint: 'Reads only titles, your prompts and search terms from the last 14 days of sessions; nothing is uploaded.',
         scanHeadline: 'Ranked from {sessions} work sessions and {searches} searches across the last {days} days.',
         scanNarrative: 'Today’s attention leans toward {themes}.',
-        seedHint: 'Bundled sample data (demo entries). Point the plugin at your own briefing folder for real briefings.',
-        sampleNotice: 'No briefing folder found — showing bundled sample data. Set the briefing folder in the plugin config to read your own briefings.',
+        seedHint: 'Showing bundled sample data until the first automatic briefing is ready.',
+        sampleNotice: 'Today’s briefing is not generated yet, so bundled sample data is shown. The plugin generates one every day; press Refresh to generate it now.',
         timeout: 'The request timed out. Try again.',
         typeAll: 'All types',
         filterType: 'Type',
@@ -764,6 +768,8 @@ window.__ModuleLoader__.load({
       }, [meta, zh])
       const pct = total > 0 ? Math.round((readCount / total) * 100) : 0
       const copy = focusCopy(focus, t, zh)
+      const chipLabel = source?.generating ? t('updating') : (source?.live ? t('sourceLive') : t('sourceSeed'))
+      const chipTitle = source?.generating ? t('updating') : (source?.live ? t('sourceNote') : t('seedHint'))
 
       return h('aside', { className: 'ad-rail' },
         h('div', { className: 'ad-brand' },
@@ -773,8 +779,8 @@ window.__ModuleLoader__.load({
             h('p', null, t('tagline'))),
           h('span', {
             className: 'ad-brand-mark',
-            title: source?.live ? t('sourceNote') : t('seedHint'),
-          }, source?.live ? t('sourceLive') : t('sourceSeed'))),
+            title: chipTitle,
+          }, chipLabel)),
 
         h('button', { className: 'ad-focuscard', onClick: onOpenFocus, title: t('focusHint') },
           h('div', { className: 'ad-focuscard-head' },
@@ -1041,6 +1047,7 @@ window.__ModuleLoader__.load({
       const [wide, setWide] = useState(false)
       const searchRef = useRef(null)
       const mainRef = useRef(null)
+      const reportRef = useRef(null)
 
       useEffect(() => {
         prefsRef.current = prefs
@@ -1132,12 +1139,44 @@ window.__ModuleLoader__.load({
         window.setTimeout(() => setNotice(current => current === message ? '' : current), 4200)
       }, [])
 
+      useEffect(() => {
+        reportRef.current = report
+      }, [report])
+
+      // A fast first paint must not hide a briefing that is still being
+      // generated, so poll quietly and swap in the report once it changes.
+      useEffect(() => {
+        const timer = window.setInterval(async () => {
+          if (document.visibilityState === 'hidden') return
+          try {
+            const value = await call('bootstrap', { focus: prefsRef.current })
+            if (!value) return
+            setMeta(value.reports || [])
+            setSource(value.source || null)
+            if (value.focus) setFocus(value.focus)
+            const current = reportRef.current
+            if (!current && value.active) {
+              setReport(value.active)
+              setActiveDate(value.active.date)
+              setPhase('ready')
+              return
+            }
+            if (current && value.active && value.active.date === current.date && value.active.updatedAt !== current.updatedAt) {
+              setReport(value.active)
+            }
+          } catch {
+            // Keep serving whatever briefing is already on screen.
+          }
+        }, 20_000)
+        return () => window.clearInterval(timer)
+      }, [call])
+
       const refresh = useCallback(async () => {
         setBusy(true)
         try {
-          const value = await call('bootstrap', { focus: prefsRef.current, force: true })
+          const value = await call('refresh', { focus: prefsRef.current })
           applyBootstrap(value)
-          notify(tr('focusSub'))
+          notify(tr('updated'))
         } catch (err) {
           notify(err?.message || String(err))
         } finally {
@@ -1354,6 +1393,8 @@ window.__ModuleLoader__.load({
       }
 
       const headLabel = activeDate === todayString() ? tr('today') : (report.weekday || '')
+      const leadText = zh ? (report.lead || '') : (report.leadEn || report.lead || '')
+      const actionText = zh ? (report.action || '') : (report.actionEn || report.action || '')
       const typeOptions = ['all', ...types]
 
       return h('div', { className: `ad-root${density === 'compact' ? ' ad-compact' : ''}${wide ? ' ad-readmode' : ''}` },
@@ -1370,7 +1411,7 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: 'sun', size: 12 }),
                   h('span', null, `${tr('brand')} · ${report.date}`)),
                 h('h2', null, `${fmtDate(report.date, zh)}${headLabel ? ` · ${headLabel}` : ''}`),
-                h('p', null, `${total} ${tr('items')}${report.generated ? ` · ${tr('generated')} ${report.generated}` : ''}${readCount ? ` · ${tr('readProgress')} ${readCount}/${total}` : ''}`)),
+                h('p', null, `${total} ${tr('items')}${report.generated ? ` · ${tr('generated')} ${report.generated}` : ''}${source?.generating ? ` · ${tr('updating')}` : ''}${readCount ? ` · ${tr('readProgress')} ${readCount}/${total}` : ''}`)),
               h('div', { className: 'ad-headactions' },
                 h('select', {
                   className: 'ad-btn ad-mobile-date',
@@ -1428,16 +1469,16 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'ad-body' },
             h('section', { className: 'ad-hero' },
-              source && !source.live ? h('div', { className: 'ad-seedbar' },
+              (source?.mode === 'demo' || (!source && report.source === 'demo')) ? h('div', { className: 'ad-seedbar' },
                 h(Icon, { name: 'spark', size: 13 }),
                 h('span', null, tr('sampleNotice'))) : null,
               h('div', { className: 'ad-hero-kicker' }, h(Icon, { name: 'flame', size: 13 }), h('span', null, tr('todayBrief'))),
-              h('p', { className: 'ad-lead' }, report.lead || ''),
-              report.action ? h('div', { className: 'ad-actionbox' },
+              h('p', { className: 'ad-lead' }, leadText),
+              actionText ? h('div', { className: 'ad-actionbox' },
                 h('div', { className: 'ad-actionicon' }, h(Icon, { name: 'target', size: 15 })),
                 h('div', null,
                   h('b', null, tr('todayAction')),
-                  h('p', null, report.action))) : null),
+                  h('p', null, actionText))) : null),
 
             showPriority ? h('section', null,
               h('div', { className: 'ad-sechead' },
