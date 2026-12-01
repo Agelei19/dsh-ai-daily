@@ -1,0 +1,8 @@
+{
+  "meta": {
+    "title": "AI Daily",
+    "description": "Read the daily AI briefing from the sidebar, with focus tuned to your recent work and searches.",
+    "detail": "AI Daily turns the AI日报 folder on your Desktop into a reading surface inside DSH: browse top stories, engineering, real-world adoption and embodied AI by date, search across briefings, filter unread items, sort by focus, and keep reading progress. The focus radar scans the last 14 days of sessions and web searches to put what you are working on first; topics can also be boosted or muted by hand."
+  },
+  "panelName": "AI Daily"
+}

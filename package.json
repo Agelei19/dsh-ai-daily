@@ -1,0 +1,57 @@
+{
+  "name": "dsh-ai-daily",
+  "version": "1.2.0",
+  "type": "module",
+  "description": "Read daily AI briefings inside DeepSeek Harness: browse by date, search, filter unread, and rank stories by your recent work and searches. · 把桌面 AI日报 变成 DSH 里的阅读面板。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "ai-daily",
+    "briefing",
+    "news",
+    "reader",
+    "日报"
+  ],
+  "license": "MIT",
+  "author": "Agelei19",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Agelei19/dsh-ai-daily.git"
+  },
+  "homepage": "https://github.com/Agelei19/dsh-ai-daily#readme",
+  "bugs": {
+    "url": "https://github.com/Agelei19/dsh-ai-daily/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./seed.json": "./seed.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "seed.json",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "docs/DETAIL.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}
