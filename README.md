@@ -36,7 +36,7 @@ dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily
 No `git`? Add the tarball instead:
 
 ```powershell
-dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily/releases/download/v1.2.0/dsh-ai-daily-1.2.0.tgz
+dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily/releases/download/v1.2.1/dsh-ai-daily-1.2.1.tgz
 ```
 
 Then refresh the page: **AI 日报** appears in the sidebar.
@@ -61,7 +61,9 @@ The folder is only read: nothing is written back and nothing leaves the machine.
 `seed.json` ships six demo briefings (2026-11-25 → 2026-11-30) written only for this plugin:
 generic industry-style entries with no real URLs, no personal notes and no third-party contacts.
 It keeps the panel usable before you wire up your own folder; the panel labels it **内置存档 /
-Bundled archive** and the rail shows a hint explaining that it is sample data.
+Bundled archive** and the rail shows a hint explaining that it is sample data. The reader also
+shows a one-line notice above the lead whenever no folder is found, so it is always clear that the
+content is a demo.
 
 ## Privacy
 
@@ -130,7 +132,7 @@ dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily
 没有 `git` 就用 Release 里的预构建包：
 
 ```powershell
-dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily/releases/download/v1.2.0/dsh-ai-daily-1.2.0.tgz
+dsh plugin --profile desktop add https://github.com/Agelei19/dsh-ai-daily/releases/download/v1.2.1/dsh-ai-daily-1.2.1.tgz
 ```
 
 装好后刷新页面，左侧栏会出现 **AI 日报**。
@@ -154,7 +156,7 @@ Host 端默认读 `~/Desktop/AI日报`；想换路径就在 profile 的 `cordis.
 
 `seed.json` 内置六天的演示简报（2026-11-25 → 2026-11-30），内容是专为本插件编写的通用条目：
 没有真实链接、没有个人备注、没有第三方联系人。接上自己的日报文件夹后即显示真实内容；面板上
-会标出 **内置存档**，并在侧栏提示这是示例数据。
+会标出 **内置存档**，并在侧栏提示这是示例数据；找不到日报文件夹时，正文顶部也会显示一行提示，说明当前是示例内容。
 
 ## 隐私
 

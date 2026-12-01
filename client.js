@@ -100,6 +100,7 @@ window.__ModuleLoader__.load({
         scanHeadline: '已结合近 {days} 天的 {sessions} 个工作会话和 {searches} 次搜索，为你调整今日排序。',
         scanNarrative: '今天的注意力集中在 {themes} 等方向。',
         seedHint: '内置示例数据（演示条目），接入自己的日报文件夹后显示真实日报。',
+        sampleNotice: '未找到日报文件夹，当前显示内置示例数据；在插件配置里填写日报文件夹路径即可换成你自己的日报。',
         timeout: '请求超时，请稍后再试。',
         typeAll: '全部类型',
         filterType: '类型',
@@ -191,6 +192,7 @@ window.__ModuleLoader__.load({
         scanHeadline: 'Ranked from {sessions} work sessions and {searches} searches across the last {days} days.',
         scanNarrative: 'Today’s attention leans toward {themes}.',
         seedHint: 'Bundled sample data (demo entries). Point the plugin at your own briefing folder for real briefings.',
+        sampleNotice: 'No briefing folder found — showing bundled sample data. Set the briefing folder in the plugin config to read your own briefings.',
         timeout: 'The request timed out. Try again.',
         typeAll: 'All types',
         filterType: 'Type',
@@ -388,6 +390,8 @@ window.__ModuleLoader__.load({
 }
 .ad-hero-kicker { display: flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 600; letter-spacing: 0; color: var(--dsw-alias-brand-primary); }
 .ad-lead { margin: 9px 0 0; max-width: 68ch; font-size: clamp(16px, 1.35vw, 18px); line-height: 1.75; font-weight: 450; letter-spacing: 0; color: var(--dsw-alias-label-primary); text-wrap: pretty; }
+.ad-seedbar { display: flex; gap: 8px; align-items: flex-start; margin: 12px 0 2px; padding: 9px 11px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, transparent); border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; }
+.ad-seedbar svg { flex: none; margin-top: 2px; color: var(--dsw-alias-brand-primary); }
 .ad-actionbox { display: flex; gap: 9px; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); }
 .ad-actionicon { flex: none; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, transparent); }
 .ad-actionbox b { display: block; font-size: 10.5px; letter-spacing: 0; color: var(--dsw-alias-brand-primary); font-weight: 600; }
@@ -1424,6 +1428,9 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'ad-body' },
             h('section', { className: 'ad-hero' },
+              source && !source.live ? h('div', { className: 'ad-seedbar' },
+                h(Icon, { name: 'spark', size: 13 }),
+                h('span', null, tr('sampleNotice'))) : null,
               h('div', { className: 'ad-hero-kicker' }, h(Icon, { name: 'flame', size: 13 }), h('span', null, tr('todayBrief'))),
               h('p', { className: 'ad-lead' }, report.lead || ''),
               report.action ? h('div', { className: 'ad-actionbox' },
